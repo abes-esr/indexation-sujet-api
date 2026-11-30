@@ -588,10 +588,12 @@ async def index_subjects(Title: str, Summary: str = None, docId: str = '', model
                 result_data[model_name], _ = process_embedding_qdrant(Title, Summary, Qdrant_Client, encoder2, 'concepts_distiluse_only_mono', subjectsMaxCount)
                 end_time_model = time.time()
             elif model_name == 'victor3_chain':
-                start_time_model = time.time() 
-                result_data[model_name], _ = process_embedding_qdrant(Title, Summary, Qdrant_Client, encoder3, 'concepts_e5-large_only_mono', subjectsMaxCount)
+                # Collection 'fr' : vecteurs calculés uniquement sur les notices en français (cf. IAR-73, iar-vectorisation --lang fr)
+                start_time_model = time.time()
+                result_data[model_name], _ = process_embedding_qdrant(Title, Summary, Qdrant_Client, encoder3, 'concepts_e5-large_fr_only_mono', subjectsMaxCount)
                 end_time_model = time.time()
             elif model_name == 'victor3_chain_en':
+                # Collection 'all' : vecteurs calculés sur les notices toutes langues (iar-vectorisation --lang all)
                 start_time_model = time.time() 
                 result_data[model_name], _ = process_embedding_qdrant(Title, Summary, Qdrant_Client, encoder3, 'concepts_e5-large_only_mono', subjectsMaxCount)
                 end_time_model = time.time()
