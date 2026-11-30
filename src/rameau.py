@@ -31,7 +31,9 @@ import ast
 # http://labo-vm-1.v202.abes.fr:8071/rameau?docId=NULL&Title=Alg%C3%A8bre%20vectorielle&Summary=&models=victor1_concept,victor2,victor3_chain&aggregationType=intersection2models,llm,qdrant&subjects&MaxCount=10&Agent=RCR&vocabulary=rameau&Format=text_tree
 
 
-app = FastAPI()
+# Préfixe de chemin exposé par le reverse proxy (ex: /api/v1 en test/prod, vide en local)
+root_path = os.getenv("INDEXATION_SUJET_API_ROOT_PATH", "").strip()
+app = FastAPI(root_path=root_path)
 origins = ['*']
 
 app.add_middleware(
@@ -586,10 +588,12 @@ async def index_subjects(Title: str, Summary: str = None, docId: str = '', model
                 result_data[model_name], _ = process_embedding_qdrant(Title, Summary, Qdrant_Client, encoder2, 'concepts_distiluse_only_mono', subjectsMaxCount)
                 end_time_model = time.time()
             elif model_name == 'victor3_chain':
-                start_time_model = time.time() 
-                result_data[model_name], _ = process_embedding_qdrant(Title, Summary, Qdrant_Client, encoder3, 'concepts_e5-large_only_mono', subjectsMaxCount)
+                # Collection 'fr' : vecteurs calculés uniquement sur les notices en français (cf. IAR-73, iar-vectorisation --lang fr)
+                start_time_model = time.time()
+                result_data[model_name], _ = process_embedding_qdrant(Title, Summary, Qdrant_Client, encoder3, 'concepts_e5-large_fr_only_mono', subjectsMaxCount)
                 end_time_model = time.time()
             elif model_name == 'victor3_chain_en':
+                # Collection 'all' : vecteurs calculés sur les notices toutes langues (iar-vectorisation --lang all)
                 start_time_model = time.time() 
                 result_data[model_name], _ = process_embedding_qdrant(Title, Summary, Qdrant_Client, encoder3, 'concepts_e5-large_only_mono', subjectsMaxCount)
                 end_time_model = time.time()
