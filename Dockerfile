@@ -61,5 +61,5 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=45s --retries=3 \
     CMD curl -f http://localhost:8071/health || exit 1
 
 # Commande par défaut : lancement du serveur FastAPI avec Uvicorn
-CMD ["uvicorn", "rameau:app", "--host", "0.0.0.0", "--port", "8071"]
+CMD ["opentelemetry-instrument", "uvicorn", "rameau:app", "--host", "0.0.0.0", "--port", "8071"]
 
