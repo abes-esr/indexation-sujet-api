@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "indexation-sujet-api"
-version = "0.1.0"
+version = "0.1.1"
 description = "Service Web d'Indexation Sujet RAMEAU (API FastAPI)"
 authors = ["ABES"]
 readme = "README.md"
