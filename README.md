@@ -76,7 +76,7 @@ Génère la liste ordonnée des vedettes-matières RAMEAU suggérées pour une n
 | `Agent`            | `str` | -          |   **Oui**   | Numéro RCR (9 chiffres) ou identifiant de l'établissement demandeur. Contrôlé via la liste blanche des établissements testeurs.                                                                  |
 | `Summary`          | `str` | `""`       |     Non     | Résumé ou texte contextuel du document.                                                                                                                                                          |
 | `docId`            | `str` | `""`       |     Non     | Identifiant du document (ex. PPN de la notice Sudoc).                                                                                                                                            |
-| `models`           | `str` | `None`     |     Non     | Modèles à interroger, séparés par virgules : `victor1_concept`, `victor1_chain`, `victor2`, `victor3_chain`, `victor3_chain_en`, ou `*` pour tous. Par défaut : `victor1_concept,victor3_chain`. `victor3_chain` interroge la collection `concepts_e5-large_fr_only_mono` (notices en français uniquement) ; `victor3_chain_en`, ajouté automatiquement si le titre ou le résumé n'est pas détecté comme français, interroge `concepts_e5-large_only_mono` (toutes langues). |
+| `models`           | `str` | `None`     |     Non     | Modèles à interroger, séparés par virgules. **Un modèle = une collection Qdrant**, nommée `{concepts\|chains}_{allMin\|distiluse\|e5-large}_{fr\|alllangs}_only_mono` (`fr` : vecteurs calculés sur les notices en français ; `alllangs` : toutes langues), soit 12 modèles, ou `*` pour tous. Par défaut : `chains_e5-large_fr_only_mono,concepts_allMin_fr_only_mono` (le script WinIBW ajoute `concepts_distiluse_fr_only_mono`). `concepts_e5-large_alllangs_only_mono` est ajouté automatiquement si le titre ou le résumé n'est pas détecté comme français. Les anciens noms (`victor1_concept`, `victor1_chain`, `victor2`, `victor3_chain`, `victor3_chain_en`) restent acceptés temporairement et sont convertis vers le nom de collection. |
 | `aggregationType`  | `str` | `None`     |     Non     | Stratégie(s) d'agrégation séparées par virgules : `union`, `intersection`, `intersection2models`, `intersection2models1best`, `cross`, `llm`, `lilimarlene`, `qdrant`, `embbed`.                 |
 | `subjectsMaxCount` | `int` | `5`        |     Non     | Nombre maximum de suggestions retenues par modèle.                                                                                                                                               |
 | `vocabulary`       | `str` | `'rameau'` |     Non     | Vocabulaire contrôlé cible (défaut : `rameau`).                                                                                                                                                  |
@@ -85,9 +85,9 @@ Génère la liste ordonnée des vedettes-matières RAMEAU suggérées pour une n
 #### Exemples de requêtes complètes selon l'environnement :
 
 - **Test** :
-  `http://donut-test.abes.fr:8071/rameau?docId=NULL&Title=Alg%C3%A8bre%20vectorielle&Summary=&models=victor1_concept,victor2,victor3_chain&aggregationType=union,cross,qdrant&subjects&MaxCount=10&Agent=RCR&vocabulary=rameau&Format=text_tree`
+  `http://donut-test.abes.fr:8071/rameau?docId=NULL&Title=Alg%C3%A8bre%20vectorielle&Summary=&models=chains_e5-large_fr_only_mono,concepts_allMin_fr_only_mono,concepts_distiluse_fr_only_mono&aggregationType=union,cross,qdrant&subjects&MaxCount=10&Agent=RCR&vocabulary=rameau&Format=text_tree`
 - **Production** :
-  `http://donut-prod.abes.fr:8071/rameau?docId=NULL&Title=Alg%C3%A8bre%20vectorielle&Summary=&models=victor1_concept,victor2,victor3_chain&aggregationType=union,cross,qdrant&subjects&MaxCount=10&Agent=RCR&vocabulary=rameau&Format=text_tree`
+  `http://donut-prod.abes.fr:8071/rameau?docId=NULL&Title=Alg%C3%A8bre%20vectorielle&Summary=&models=chains_e5-large_fr_only_mono,concepts_allMin_fr_only_mono,concepts_distiluse_fr_only_mono&aggregationType=union,cross,qdrant&subjects&MaxCount=10&Agent=RCR&vocabulary=rameau&Format=text_tree`
 
 ### 2. `GET /rameau` (Interface de test HTML)
 
@@ -174,9 +174,9 @@ Les variables d'environnement sont gérées de manière centralisée par [`src/c
 ┌───────────────────────────────┐ ┌───────────────────────┐ ┌─────────────────────────────────────┐
 │      Qdrant Vector DB         │ │      Service LLM      │ │             Volumes CSV             │
 │        (Port 6333)            │ │ (Port 11434 / distant)│ │          (./volumes/csv/)           │
-│  • concepts_allMin_only_mono  │ │ • Llama 3.1           │ │  • rameau_ancestors_df.csv          │
-│  • concepts_distiluse_only... │ │ • Filtrage sémantique │ │  • rameau_parents.csv               │
-│  • concepts_e5-large_only_mono│ │   des faux-positifs   │ │  • rameau_subdivisionsONLY.csv      │
+│  • 12 collections             │ │ • Llama 3.1           │ │  • rameau_ancestors_df.csv          │
+│    {concepts|chains}_{modèle} │ │ • Filtrage sémantique │ │  • rameau_parents.csv               │
+│    _{fr|alllangs}_only_mono   │ │   des faux-positifs   │ │  • rameau_subdivisionsONLY.csv      │
 └───────────────────────────────┘ └───────────────────────┘ └─────────────────────────────────────┘
                 ▲                                                           ▲
                 │ Logs stdout                                               │ Métriques & Alertes
