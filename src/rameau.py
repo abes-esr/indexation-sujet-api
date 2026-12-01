@@ -108,6 +108,7 @@ print(sys.getsizeof(get_lang))
 abes_llama3 = os.getenv('INDEXATION_SUJET_LLM_URL', os.getenv('ABES_LLM_URL', 'http://indexation-sujet-llm:11434/v1'))
 key_abes_llama3 = os.getenv('INDEXATION_SUJET_LLM_KEY', os.getenv('ABES_LLM_KEY', 'ollama'))
 abes_model = os.getenv('INDEXATION_SUJET_LLM_MODEL', os.getenv('ABES_LLM_MODEL', 'llama-3.1-8b'))
+print(f"[RAMEAU] LLM : url={abes_llama3} modèle={abes_model}")
 
 # Créer une connexion à un LLM:
 client = OpenAI(
@@ -179,7 +180,7 @@ def llm_select(text, propositions, instruction):
         )
         resu = response.choices[0].message.content
     except Exception as e :
-        print(e)
+        print(f"[RAMEAU] Erreur LLM ({abes_llama3}, modèle {abes_model}) : {type(e).__name__} : {e} / cause : {e.__cause__!r}")
     print(pc()-t0)
     return resu
 
