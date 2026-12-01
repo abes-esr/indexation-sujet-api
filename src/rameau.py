@@ -81,15 +81,6 @@ MODELS = [
 ]
 _MODELS_BY_LOWER = {m.lower(): m for m in MODELS}
 
-# Anciens noms (labo), acceptés pendant la transition et convertis vers le nom de collection
-LEGACY_MODEL_ALIASES = {
-    'victor1_concept': 'concepts_allMin_fr_only_mono',
-    'victor1_chain': 'concepts_allMin_fr_only_mono',   # était un doublon de victor1_concept
-    'victor2': 'concepts_distiluse_fr_only_mono',
-    'victor3_chain': 'chains_e5-large_fr_only_mono',
-    'victor3_chain_en': 'concepts_e5-large_alllangs_only_mono',
-}
-
 # Modèles par défaut (param "models" absent) et utilisés pour l'union passée au LLM
 DEFAULT_BEST_MODELS = ['chains_e5-large_fr_only_mono', 'concepts_allMin_fr_only_mono']
 # Modèles complémentaires pour l'agrégation intersection2models1best
@@ -101,7 +92,7 @@ NON_FR_MODEL = 'concepts_e5-large_alllangs_only_mono'
 def resolve_model(name):
     """Renvoie le nom canonique (collection Qdrant) d'un modèle demandé, ou None s'il est inconnu."""
     key = name.strip().lower()
-    return LEGACY_MODEL_ALIASES.get(key) or _MODELS_BY_LOWER.get(key)
+    return _MODELS_BY_LOWER.get(key)
 
 
 def encoder_for(model):
@@ -552,7 +543,7 @@ async def index_subjects(Title: str, Summary: str = None, docId: str = '', model
     elif models == "*" :
         liste_models_in_param = [ x for x in liste_models]
     else:
-        # Nom de collection (insensible à la casse) ou ancien nom victor*, converti en nom canonique
+        # Nom de collection (insensible à la casse), converti en nom canonique
         liste_models_in_param = []
         for m in models.split(','):
             if not m.strip():
