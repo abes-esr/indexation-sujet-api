@@ -25,10 +25,10 @@ import ast
 
 
 #avec cross et faiss
-# http://labo-vm-1.v202.abes.fr:8071/rameau?docId=NULL&Title=Alg%C3%A8bre%20vectorielle&Summary=&models=victor1_concept,victor2,victor3_chain&aggregationType=union,cross,faiss&subjects&MaxCount=10&Agent=RCR&vocabulary=rameau&Format=text_tree
+# http://labo-vm-1.v202.abes.fr:8071/rameau?docId=NULL&Title=Alg%C3%A8bre%20vectorielle&Summary=&models=chains_e5-large_fr_only_mono,concepts_allMin_fr_only_mono,concepts_distiluse_fr_only_mono&aggregationType=union,cross,faiss&subjects&MaxCount=10&Agent=RCR&vocabulary=rameau&Format=text_tree
 
 #avec llm et gdrant
-# http://labo-vm-1.v202.abes.fr:8071/rameau?docId=NULL&Title=Alg%C3%A8bre%20vectorielle&Summary=&models=victor1_concept,victor2,victor3_chain&aggregationType=intersection2models,llm,qdrant&subjects&MaxCount=10&Agent=RCR&vocabulary=rameau&Format=text_tree
+# http://labo-vm-1.v202.abes.fr:8071/rameau?docId=NULL&Title=Alg%C3%A8bre%20vectorielle&Summary=&models=chains_e5-large_fr_only_mono,concepts_allMin_fr_only_mono,concepts_distiluse_fr_only_mono&aggregationType=intersection2models,llm,qdrant&subjects&MaxCount=10&Agent=RCR&vocabulary=rameau&Format=text_tree
 
 
 # Préfixe de chemin exposé par le reverse proxy (ex: /api/v1 en test/prod, vide en local)
@@ -61,6 +61,43 @@ encoder1 = SentenceTransformer('all-MiniLM-L6-v2', device=device)
 encoder2 = SentenceTransformer('distiluse-base-multilingual-cased-v2', device=device)
 encoder3 = SentenceTransformer('intfloat/multilingual-e5-large', device=device)
 encoder4 = CrossEncoder("cross-encoder/mmarco-mMiniLMv2-L12-H384-v1", device=device)
+
+# ==============================================================================
+# Modèles interrogeables = collections Qdrant produites par iar-vectorisation
+# Nom : {concepts|chains}_{alias}_{fr|alllangs}_only_mono
+#   - alias  : modèle d'embedding (allMin, distiluse, e5-large) — le même encodeur sert à la requête
+#   - fr     : vecteurs calculés sur les notices en français uniquement ; alllangs : toutes langues
+# ==============================================================================
+ENCODERS_BY_ALIAS = {
+    'allMin': encoder1,      # all-MiniLM-L6-v2
+    'distiluse': encoder2,   # distiluse-base-multilingual-cased-v2
+    'e5-large': encoder3,    # intfloat/multilingual-e5-large
+}
+MODELS = [
+    f"{typologie}_{alias}_{lang}_only_mono"
+    for typologie in ('concepts', 'chains')
+    for alias in ENCODERS_BY_ALIAS
+    for lang in ('fr', 'alllangs')
+]
+_MODELS_BY_LOWER = {m.lower(): m for m in MODELS}
+
+# Modèles par défaut (param "models" absent) et utilisés pour l'union passée au LLM
+DEFAULT_BEST_MODELS = ['chains_e5-large_fr_only_mono', 'concepts_allMin_fr_only_mono']
+# Modèles complémentaires pour l'agrégation intersection2models1best
+COMPLEMENTARY_MODELS = ['concepts_distiluse_fr_only_mono']
+# Modèle ajouté automatiquement si le titre ou le résumé n'est pas détecté comme français
+NON_FR_MODEL = 'concepts_e5-large_alllangs_only_mono'
+
+
+def resolve_model(name):
+    """Renvoie le nom canonique (collection Qdrant) d'un modèle demandé, ou None s'il est inconnu."""
+    key = name.strip().lower()
+    return _MODELS_BY_LOWER.get(key)
+
+
+def encoder_for(model):
+    """Encodeur à utiliser pour interroger la collection : déduit de l'alias contenu dans son nom."""
+    return ENCODERS_BY_ALIAS[model.split('_')[1]]
 
 
 # Chemins d'accès exclusifs aux données (/app/data)
@@ -108,6 +145,7 @@ print(sys.getsizeof(get_lang))
 abes_llama3 = os.getenv('INDEXATION_SUJET_LLM_URL', os.getenv('ABES_LLM_URL', 'http://indexation-sujet-llm:11434/v1'))
 key_abes_llama3 = os.getenv('INDEXATION_SUJET_LLM_KEY', os.getenv('ABES_LLM_KEY', 'ollama'))
 abes_model = os.getenv('INDEXATION_SUJET_LLM_MODEL', os.getenv('ABES_LLM_MODEL', 'llama-3.1-8b'))
+print(f"[RAMEAU] LLM : url={abes_llama3} modèle={abes_model}")
 
 # Créer une connexion à un LLM:
 client = OpenAI(
@@ -179,7 +217,7 @@ def llm_select(text, propositions, instruction):
         )
         resu = response.choices[0].message.content
     except Exception as e :
-        print(e)
+        print(f"[RAMEAU] Erreur LLM ({abes_llama3}, modèle {abes_model}) : {type(e).__name__} : {e} / cause : {e.__cause__!r}")
     print(pc()-t0)
     return resu
 
@@ -479,10 +517,10 @@ instruction = "Parmi la liste de mots-clés qui suit, donne-moi la sous-liste de
 @app.get("/rameau")
 async def index_subjects(Title: str, Summary: str = None, docId: str = '', models: str = None, aggregationType: str = None, vocabulary: str = 'rameau', subjectsMaxCount: int = 5, Agent: str = '', Format: str = 'json',request: Request=None):
     #print(request.headers['user-agent'])
-    liste_models = ['victor3_chain', 'victor1_concept','victor1_chain','victor2']  # english model 'victor3_chain_en' not yet in this list
+    liste_models = list(MODELS)  # modèles = collections Qdrant (cf. MODELS)
     liste_agregation = ['union','intersection','intersection2models','intersection2models1best', 'llm', 'lilimarlene','cross','qdrant','embbed']
-    liste_models_best = [ 'victor1_concept', 'victor3_chain']
-    liste_complementarymodels = ['victor2'] # pour intersection2models1best (ne garder ici que les modèles vraiment différents des bestmodels.)
+    liste_models_best = list(DEFAULT_BEST_MODELS)
+    liste_complementarymodels = list(COMPLEMENTARY_MODELS) # pour intersection2models1best (ne garder ici que les modèles vraiment différents des bestmodels.)
     liste_models_in_param = [] #models given in the url param "models"
     #print("liste_models_in_param un debut : "+str(liste_models_in_param))
     
@@ -505,45 +543,28 @@ async def index_subjects(Title: str, Summary: str = None, docId: str = '', model
     elif models == "*" :
         liste_models_in_param = [ x for x in liste_models]
     else:
-        liste_models_in_param = [m.strip().lower() for m in models.split(',')]
-    #print("liste_models_in_param après test None ou * : "+str(liste_models_in_param))
-    #print("liste_models_in_param après test None ou * : "+str(liste_models_in_param))
-        
+        # Nom de collection (insensible à la casse), converti en nom canonique
+        liste_models_in_param = []
+        for m in models.split(','):
+            if not m.strip():
+                continue
+            canonical = resolve_model(m)
+            if canonical is None:
+                raise HTTPException(status_code=404, detail=f"Le modèle '{m.strip()}' n'est pas dans la liste des modèles disponibles. Modèles disponibles : {', '.join(liste_models)}")
+            if canonical not in liste_models_in_param:
+                liste_models_in_param.append(canonical)
+
     if Summary is None :
         Summary = ""
     #print(Summary)
    
-    # Si le titre et/ou le résumé ne sont pas en français, on ajoute le modèle int float/multilingual-e5-large (même si seulement calculé sur de l'anglais))
-    if get_lang(Title) != "fr"  :
-        # ajout d'un modèle multilingue
-        liste_models_in_param.insert(0, "victor3_chain_en") # ajout de victor3_chain_en 
-        liste_models.insert(0, "victor3_chain_en") # ajout de victor3_chain_en
-        liste_models_best.insert(0, "victor3_chain_en") # ajout de victor3_chain_en
-        # retrait d'un modèle inadapté : plutôt le faire côté client
-        '''
-        liste_models_in_param.remove("victor1_concept")
-        liste_models.remove("victor1_concept")
-        liste_models_best.remove("victor1_concept")
-        '''
-        #print("liste_models_in_param après test langue : "+str(liste_models_in_param))
-    elif Summary != "" and Summary != None :
-        #print("Summary pas nul")
-        #print("get_lang(Summary) :"+get_lang(Summary)+"fin")
-        if get_lang(Summary) != "fr" :
-            #print("Summary pas fr")
-            # ajout d'un modèle multilingue
-            liste_models_in_param.insert(0, "victor3_chain_en") # ajout de victor3_chain_en 
-            liste_models.insert(0, "victor3_chain_en") # ajout de victor3_chain_en
-            liste_models_best.insert(0, "victor3_chain_en") # ajout de victor3_chain_en
-            # retrait d'un modèle inadapté : plutôt le faire côté client
-            #liste_models_in_param.remove("victor1_concept")
-            #liste_models.remove("victor1_concept")
-            #liste_models_best.remove("victor1_concept")
-    
-    if liste_models_in_param:
-        for model in liste_models_in_param :
-            if model.strip() not in liste_models:
-                        raise HTTPException(status_code=404, detail=f"Le modèle '{model.strip()}' n'est pas dans la liste des modèles disponibles.Modèles disponibles : {', '.join(liste_models)}")
+    # Si le titre ou le résumé n'est pas en français, on ajoute le modèle e5-large calculé sur les notices toutes langues
+    non_fr = get_lang(Title) != "fr" or (Summary != "" and get_lang(Summary) != "fr")
+    if non_fr:
+        if NON_FR_MODEL not in liste_models_in_param:
+            liste_models_in_param.insert(0, NON_FR_MODEL)
+        if NON_FR_MODEL not in liste_models_best:
+            liste_models_best.insert(0, NON_FR_MODEL)
 
    #xx
     RCRs = ["991279901","341720001","RCR","040702201","040702202","041922301","050612101","060832301","060835201","081052203","103872101","103872201","103872202","110692201","130010001","130012101","130012102","130012103","130012104","130012105","130012201","130012202","130012203","130012204","130012205","130012206","130012207","130012210","130012211","130012212","130012213","130012214","130012215","130012216","130012218","130012219","130012220","130012221","130012222","130012223","130012224","130012225","130012226","130012227","130012228","130012229","130012230","130012231","130012232","130012233","130012234","130012235","130012236","130012303","130012305","130015206","130019801","130019802","130042201","130042202","130052201","130282201","130552101","130552102","130552103","130552104","130552105","130552106","130552107","130552108","130552109","130552205","130552206","130552207","130552208","130552209","130552210","130552316","130555104","130555208","130555403","130559901","130559902","130559903","130559904","132032201","132132301","132135201","132139901","141182304","212312306","221132206","221132207","222772103","222782101","222782201","241725201","263622101","263622201","263622202","263622203","263622302","290395201","301892101","301892102","301892103","301892104","301892105","301892201","301899901","340322101","340322102","341720002","341722101","341722102","341722103","341722104","341722105","341722106","341722108","341722109","341722110","341722111","341722112","341722113","341722204","341722206","341722207","341722208","341722209","341722210","341722211","341722212","341722213","341722214","341722215","341722216","341722217","341722218","341722219","341722220","341722221","341722222","341722223","341722224","341722225","341722226","341722227","341722228","341722229","341722230","341722231","341722232","341722233","341722234","341722235","341722236","341722237","341722238","341722239","341722240","341722241","341722242","341722243","341722244","341722245","341722246","341722247","341722295","341722296","341722298","341722299","341722321","341723001","341725106","341725107","341729801","341729802","341729901","343012101","350472301","350935201","352380001","352380002","352382101","352382102","352382103","352382104","352382105","352382106","352382122","352382126","352382136","352382139","352382209","352382210","352382212","352382213","352382215","352382217","352382221","352382227","352382230","352382233","352382237","352382238","352382239","352382240","352382241","352382242","352382243","352382244","352382245","352382246","352382248","352382249","352382250","352382251","352382339","352385136","352385201","352389801","352389902","361455201","372610001","372610011","372612101","372612102","372612103","372612104","372612201","372612203","372612204","372612205","372612206","372612208","372612209","372612210","372612211","372612212","372612213","372612214","372612215","372612216","372612217","372612218","372612302","372615206","372615207","372615209","372619801","381512201","381852101","381852202","381852203","381852205","381852206","381852207","381852208","381852209","381852210","381852301","381852305","381852306","384210001","384212101","384212102","384212103","384212202","384212203","384212205","384212207","384212208","384212209","384212213","384212214","384212218","384212221","384212223","384212224","384212226","384212227","384212229","384212233","384212237","384212238","384212301","384212302","384212304","384215102","384215204","384219801","384219901","384219902","385162101","385442201","410182101","480952201","511082201","514540001","514542101","514542102","514542103","514542104","514542217","514542218","514542304","514549801","514549901","521212201","543952311","661362201","730652301","740102302","740422301","751050006","751050009","751052119","751052304","751052305","751052306","751052307","751052308","751052309","751052310","751052311","751052312","751052313","751052328","751052337","751055103","751055104","751055105","751055106","751055206","751055207","751055208","751055209","751055214","751055215","751055221","751055226","751055229","751055232","751055233","751059804","751059807","751059902","751059911","751070003","751072303","751079802","751079901","751122301","751132301","751162302","763512303","781585201","840072203","841275201","861942305","911145101","991270001","991272301","991272302","991272303","991279801"]
@@ -574,30 +595,11 @@ async def index_subjects(Title: str, Summary: str = None, docId: str = '', model
     
     if vocabulary == 'rameau':
         for model_name in liste_models_in_param:
-            # Marqueur de temps pour chaque modèle
-            if model_name == 'victor1_concept':
-                start_time_model = time.time() 
-                result_data[model_name], _ = process_embedding_qdrant(Title, Summary, Qdrant_Client, encoder1, 'concepts_allMin_only_mono', subjectsMaxCount)
-                end_time_model = time.time()
-            elif model_name == 'victor1_chain':
-                start_time_model = time.time() 
-                result_data[model_name], _ = process_embedding_qdrant(Title, Summary, Qdrant_Client, encoder1, 'concepts_allMin_only_mono', subjectsMaxCount)
-                end_time_model = time.time()
-            elif model_name == 'victor2':
-                start_time_model = time.time() 
-                result_data[model_name], _ = process_embedding_qdrant(Title, Summary, Qdrant_Client, encoder2, 'concepts_distiluse_only_mono', subjectsMaxCount)
-                end_time_model = time.time()
-            elif model_name == 'victor3_chain':
-                # Collection 'fr' : vecteurs calculés uniquement sur les notices en français (cf. IAR-73, iar-vectorisation --lang fr)
-                start_time_model = time.time()
-                result_data[model_name], _ = process_embedding_qdrant(Title, Summary, Qdrant_Client, encoder3, 'concepts_e5-large_fr_only_mono', subjectsMaxCount)
-                end_time_model = time.time()
-            elif model_name == 'victor3_chain_en':
-                # Collection 'all' : vecteurs calculés sur les notices toutes langues (iar-vectorisation --lang all)
-                start_time_model = time.time() 
-                result_data[model_name], _ = process_embedding_qdrant(Title, Summary, Qdrant_Client, encoder3, 'concepts_e5-large_only_mono', subjectsMaxCount)
-                end_time_model = time.time()
-            
+            # Le nom du modèle est le nom de la collection Qdrant ; l'encodeur est déduit de son alias
+            start_time_model = time.time()
+            result_data[model_name], _ = process_embedding_qdrant(Title, Summary, Qdrant_Client, encoder_for(model_name), model_name, subjectsMaxCount)
+            end_time_model = time.time()
+
             # Limiter le nombre de résultats si nécessaire
             if subjectsMaxCount is not None and subjectsMaxCount > 0:
                 for key in result_data:
@@ -869,7 +871,7 @@ function loadRameau() {
   xhttp.onload = function() {
     document.getElementById("resu").innerHTML = this.responseText;
   }
-  xhttp.open("GET","https://hub-rdftotal.idref.fr/rameau?docId=null&Title="+encodeURIComponent(document.getElementById("titre").value)+"&Summary="+encodeURIComponent(document.getElementById("resume").value)+"&models=victor3_chain,omi2,victor1_concept,victor2&aggregationType=intersection2models,llm&subjectsMaxCount="+encodeURIComponent(document.getElementById("hitscount").value)+"&Agent="+document.getElementById("rcr").value+"&vocabulary=rameau&Format=html"
+  xhttp.open("GET","https://hub-rdftotal.idref.fr/rameau?docId=null&Title="+encodeURIComponent(document.getElementById("titre").value)+"&Summary="+encodeURIComponent(document.getElementById("resume").value)+"&models=chains_e5-large_fr_only_mono,concepts_allMin_fr_only_mono,concepts_distiluse_fr_only_mono&aggregationType=intersection2models,llm&subjectsMaxCount="+encodeURIComponent(document.getElementById("hitscount").value)+"&Agent="+document.getElementById("rcr").value+"&vocabulary=rameau&Format=html"
 );
   xhttp.send();
 }

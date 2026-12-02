@@ -70,17 +70,19 @@ def extract_json_qdrant(text):
     
 def process_label(label):
     regexppn = '[0-9]{8}([0-9]|X){1}'
-    mots_ids = label.split('--')  # Séparation en cas de plusieurs mots#id
+    # Séparation en cas de plusieurs mots#id (collections chains_ : 'PPN#mot -- PPN#mot')
+    mots_ids = [mot_id.strip() for mot_id in label.split('--')]
     print("")
     print("mots_ids",mots_ids)
-    mots = [mot_id.split('#')[0] for mot_id in mots_ids]  # Extraction des mots
-    ids = [mot_id.split('#')[1] for mot_id in mots_ids]  # Extraction des IDs
+    # partition (et non split()[1]) : un fragment sans '#' ne fait plus planter toute la requête (erreur 500)
+    mots = [mot_id.partition('#')[0] for mot_id in mots_ids]  # Extraction des mots
+    ids = [mot_id.partition('#')[2] for mot_id in mots_ids]  # Extraction des IDs
     # swap of ids and mots list because somme models are built this way : 027229629#Bureaucratie, and not #Bureaucratie#02722962 !! TODO harmoniser
     if bool(re.fullmatch(regexppn, mots[0])) :         
         ids2switch = ids
         ids = mots
         mots = ids2switch
-    return '--'.join(mots), '--'.join(ids)
+    return ' -- '.join(mots), '--'.join(ids)
 
 def embedding_qdrant(titre, resume, qdrant, encoder, collection, subjectsMaxCount):
 
