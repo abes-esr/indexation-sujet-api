@@ -11,6 +11,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/app:/app/src \
     PORT=8071
 
+# Téléchargement HTTP classique des modèles HuggingFace : le protocole Xet (hf-xet)
+# bloque indéfiniment depuis le réseau Abes (incident du 04/12/2026)
+ENV HF_HUB_DISABLE_XET=1
+
 WORKDIR /app
 
 # Installation des dépendances système :
@@ -25,7 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Installation préalable de PyTorch compatible CUDA 12.6 pour le support natif de la Tesla V100 (Compute Capability 7.0)
 COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cu126 \
+    && pip install --no-cache-dir torch==2.14.1 --index-url https://download.pytorch.org/whl/cu126 \
     && pip install --no-cache-dir -r requirements.txt
 
 # Pré-téléchargement des ressources linguistiques NLTK requises par embed_lib
@@ -56,8 +60,9 @@ USER appuser
 
 EXPOSE 8071
 
-# Vérification périodique de l'état de santé du service (start-period=45s pour le chargement des modèles HuggingFace)
-HEALTHCHECK --interval=30s --timeout=10s --start-period=45s --retries=3 \
+# Vérification périodique de l'état de santé du service
+# start-period=600s : au premier démarrage (cache HuggingFace vide), ~3 Go de modèles sont téléchargés
+HEALTHCHECK --interval=30s --timeout=10s --start-period=600s --retries=3 \
     CMD curl -f http://localhost:8071/health || exit 1
 
 # Commande par défaut : lancement du serveur FastAPI avec Uvicorn

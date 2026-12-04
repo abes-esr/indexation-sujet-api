@@ -1,11 +1,16 @@
 # Dépendances principales de l'API RAMEAU (FastAPI / IA)
+# Versions figées sur l'image en service le 04/12/2026 (des versions non figées ont cassé le démarrage).
+# torch est installé à part dans le Dockerfile (index CUDA), en version figée lui aussi.
+# TODO : figer les autres dépendances à partir d'un pip freeze de l'image.
 
 # Web Framework & Server
-fastapi>=0.100.0
+fastapi==0.162.5
 uvicorn>=0.22.0
 
 # Machine Learning & Search Vectorielle
-sentence-transformers>=2.2.2
+sentence-transformers==6.3.0
+transformers==5.20.2
+huggingface_hub==2.6.0
 qdrant-client>=1.10.0
 numpy>=1.24.0
 scikit-learn>=1.2.0
@@ -28,6 +33,6 @@ python-dotenv>=1.0.0
 # OpenTelemetry
 opentelemetry-distro
 opentelemetry-exporter-otlp-proto-grpc
-opentelemetry-instrumentation-fastapi
+opentelemetry-instrumentation-fastapi==0.66b3
 opentelemetry-instrumentation-httpx
 opentelemetry-instrumentation-logging
