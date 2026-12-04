@@ -205,7 +205,7 @@ def llm_select(text, propositions, instruction):
     t0 = pc() # mesurer le temps de traitement
     content = "Voici le résumé d'un document : \n"+text+"\n---\n"+instruction+" :\n"+propositions+"\n---\n"+"Réponds de manière brève, en ne mettant que la liste des mots-clés qui ne représentent pas le contenu du résumé."
     #print(content)
-    resu="error acces llm"
+    resu = None  # None = LLM indisponible : l'appelant se replie sur intersection2models
     try :
         response = client.chat.completions.create(
           model= abes_model,
@@ -411,54 +411,20 @@ def getChildren(parent, level, not_displayed, indent, pred_dict, display_root_ch
 
 def jsonTo606(data, structure, formatt) :
 
+    agg = data["PredictionByAggregation"]
+    if "llm" in agg:
+        # Comme l'expérimentation labo : sujets retenus par le LLM + sujets communs à 2 modèles.
+        # Si le LLM est indisponible, "llm" est vide et seule l'intersection s'affiche.
+        keys = ["llm", "intersection2models"]
+    else:
+        # Sans LLM : la dernière agrégation non vide
+        order = ["union", "intersection", "intersection2models", "intersection2Models1Best", "cross", "emb"]
+        keys = [k for k in order if agg.get(k)][-1:]
     pred_dict = {}
-    if "union" in data["PredictionByAggregation"].keys() :
-        if len(data["PredictionByAggregation"]["union"]) > 0 :
-            for prediction in data["PredictionByAggregation"]["union"] :
-                print("prediction union",prediction)
-                pred_dict[prediction['id']] = prediction['label']
-    if "intersection" in data["PredictionByAggregation"].keys() :
-        if len(data["PredictionByAggregation"]["intersection"]) > 0 :
-            pred_dict = {}
-            for prediction in data["PredictionByAggregation"]["intersection"] :
-                print("prediction intersection",prediction)
-                pred_dict[prediction['id']] = prediction['label']
+    for k in keys:
+        for prediction in agg.get(k) or []:
+            pred_dict.setdefault(prediction['id'], prediction['label'])
 
-    if "intersection2models" in data["PredictionByAggregation"].keys() :
-        if len(data["PredictionByAggregation"]["intersection2models"]) > 0 :
-            pred_dict = {}
-            for prediction in data["PredictionByAggregation"]["intersection2models"] :
-                print("prediction intersection2models",prediction)
-                pred_dict[prediction['id']] = prediction['label']
-                
-    if "intersection2models1best" in data["PredictionByAggregation"].keys() :
-        if len(data["PredictionByAggregation"]["intersection2models1best"]) > 0 :
-            pred_dict = {}
-            for prediction in data["PredictionByAggregation"]["intersection2models1best"] :
-                print("prediction intersection2models1best",prediction)
-                pred_dict[prediction['id']] = prediction['label']
-                
-    if "cross" in data["PredictionByAggregation"].keys() :
-        if len(data["PredictionByAggregation"]["cross"]) > 0 :
-            pred_dict = {}
-            for prediction in data["PredictionByAggregation"]["cross"] :
-                print("prediction cross",prediction)
-                pred_dict[prediction['id']] = prediction['label']
-                
-    if "emb" in data["PredictionByAggregation"].keys() :
-        if len(data["PredictionByAggregation"]["emb"]) > 0 :
-            pred_dict = {}
-            for prediction in data["PredictionByAggregation"]["emb"] :
-                print("prediction emb",prediction)
-                pred_dict[prediction['id']] = prediction['label']
-                
-    if "llm" in data["PredictionByAggregation"].keys() :
-        if len(data["PredictionByAggregation"]["llm"]) > 0 :
-            pred_dict = {}
-            for prediction in data["PredictionByAggregation"]["llm"] :
-                print("prediction llm",prediction)
-                pred_dict[prediction['id']] = prediction['label']
-    
 
     print('pred_dict : ')
     print(pred_dict)
@@ -745,9 +711,14 @@ async def index_subjects(Title: str, Summary: str = None, docId: str = '', model
         
         if "llm" in types_propres or "lilimarlene" in types_propres:
             print("llm",types_propres)
-            union_llm_list_best=[]
-            union_llm_list_best = llm_postprocess(llm_select(Title+". "+Summary, ", ".join(labels_a_traiter), instruction), list_a_traiter)
-            
+            # Comme l'expérimentation labo : le LLM filtre l'union des modèles best (et non la dernière agrégation)
+            llm_resu = llm_select(Title+". "+Summary, ", ".join(union_labels_best), instruction)
+            if llm_resu is None:
+                print("[RAMEAU] LLM indisponible : repli sur intersection2models")
+                union_llm_list_best = []
+            else:
+                union_llm_list_best = llm_postprocess(llm_resu, union_list_best) or []
+
             print("union_llm_list_best",union_llm_list_best)
             aggregated_predictions["llm"] = union_llm_list_best
             #aggregated_predictions["llm"] = resultats_2models_list
