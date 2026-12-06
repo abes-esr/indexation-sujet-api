@@ -109,6 +109,10 @@ RESPONSES_DIR = DATA_DIR / "responses"
 print(f"[RAMEAU] Répertoire de données : {DATA_DIR.resolve()}")
 print(f"[RAMEAU] Répertoire CSV : {CSV_DIR.resolve()}")
 
+# Libellés des autorités pour la liste envoyée au LLM (voir src/labels.py)
+import labels
+labels.load_forms(labels.default_path(DATA_DIR))
+
 # Dictionnaire des ancêtres de chaque Rameau
 rameau_ancestors_df = pd.read_csv(CSV_DIR / "rameau_ancestors_df.csv")
 rameau_ancestors_df.set_index("ppn", inplace=True)
@@ -228,8 +232,8 @@ def llm_postprocess(llm_resu, union_list):
     try :
         union_labels = [x['label'] for x in union_list]
         print(". union_labels : "+str(union_labels))
-        intrus = llm_resu.split(",")
-        intrus_clean = [kw.strip() for kw in intrus]
+        # découpage sur les virgules, en retrouvant les libellés qui en contiennent (« Thèmes, motifs »)
+        intrus_clean = labels.intruders(llm_resu, union_labels)
         print(". intrus_clean : "+str(intrus_clean))
         union_labels_postLLM = list(set(union_labels) - set(intrus_clean))
         print(".. union_labels_postLLM : "+str(union_labels_postLLM))
@@ -712,12 +716,15 @@ async def index_subjects(Title: str, Summary: str = None, docId: str = '', model
         if "llm" in types_propres or "lilimarlene" in types_propres:
             print("llm",types_propres)
             # Comme l'expérimentation labo : le LLM filtre l'union des modèles best (et non la dernière agrégation)
-            llm_resu = llm_select(Title+". "+Summary, ", ".join(union_labels_best), instruction)
+            # Libellés remplacés au dernier moment par la forme retenue des autorités (les 6xx bibliographiques
+            # perdent des subdivisions, des virgules…) ; rien d'autre ne change en amont
+            llm_list = labels.relabel(union_list_best)
+            llm_resu = llm_select(Title+". "+Summary, ", ".join(x['label'] for x in llm_list), instruction)
             if llm_resu is None:
                 print("[RAMEAU] LLM indisponible : repli sur intersection2models")
                 union_llm_list_best = []
             else:
-                union_llm_list_best = llm_postprocess(llm_resu, union_list_best) or []
+                union_llm_list_best = llm_postprocess(llm_resu, llm_list) or []
 
             print("union_llm_list_best",union_llm_list_best)
             aggregated_predictions["llm"] = union_llm_list_best
@@ -740,6 +747,11 @@ async def index_subjects(Title: str, Summary: str = None, docId: str = '', model
             print("union_llm_list_emb",union_llm_list_emb)
             aggregated_predictions["emb"] = union_llm_list_emb
             #aggregated_predictions["llm"] = resultats_2models_list
+
+        # Libellés des autorités aussi pour l'intersection à deux modèles, une fois calculée (affichage homogène
+        # avec la liste llm) ; le calcul de l'intersection lui-même reste fait sur les libellés des collections
+        if "intersection2models" in aggregated_predictions:
+            aggregated_predictions["intersection2models"] = labels.relabel(aggregated_predictions["intersection2models"])
 
         response_data["PredictionByAggregation"] = aggregated_predictions
         print("response_data",response_data)
