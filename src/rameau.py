@@ -278,31 +278,27 @@ def dollar3format(ppn, format) :
         ppn2 = ppn
     return ppn2
 
-# Affichage de chaque indexation (une ligne)
-#   . Prise en compte des concepts complexes : à découper
-#   . Prise en compte des concepts qu'on ne peut employer que comme subdivision : pas de tag de zone, $x
-#   . Prise en compte du formattage : texte ou html
+# Affichage de chaque indexation (une ligne UNIMARC 606) :
+#   . Concepts complexes (chaînes séparées par '--') : vedette principale en $a, subdivisions suivantes en $x
+#   . Concepts utilisables uniquement en subdivision : pas de tag 606, sous-zone $x
+#   . Formatage du $3 : texte brut ou lien HTML IdRef
 def set606(id, label, formatt):
-    #print(label)
-    #print(id)
-    z606 = ""
-    
-    i = 0
+    """Formate une suggestion RAMEAU (concept simple ou chaîne construite) en zone UNIMARC 606."""
     if "--" in id:
         z606 = "606 ##"
-        ppns_list = id.split("--")
-        labels_list = label.split("--")
-        for x in ppns_list:
-            z606 = z606 + "$3"+ dollar3format(ppns_list[i], formatt) + "$a" + labels_list[i]
-            i += 1
-        z606 = z606 + "$2rameau\n"
-    else :
-        if id in subdivisionsONLY_list :
-            z606 = "$3"+ dollar3format(id, formatt) + "$x" + label      # subvision only
-        else :
-            z606 = "606 ##$3"+ dollar3format(id, formatt) + "$a" + label
-        i += 1
-        z606 = z606 + "$2rameau\n"       
+        ppns_list = [p.strip() for p in id.split("--")]
+        labels_list = [l.strip() for l in label.split("--")]
+        # En UNIMARC 606, seul le premier élément est en $a ; les suivants sont des subdivisions ($x)
+        for i, (ppn, lbl) in enumerate(zip(ppns_list, labels_list)):
+            sous_zone = "$a" if i == 0 else "$x"
+            z606 += f"$3{dollar3format(ppn, formatt)}{sous_zone}{lbl}"
+        z606 += "$2rameau\n"
+    else:
+        if id in subdivisionsONLY_list:
+            z606 = f"$3{dollar3format(id, formatt)}$x{label.strip()}"  # subdivision only
+        else:
+            z606 = f"606 ##$3{dollar3format(id, formatt)}$a{label.strip()}"
+        z606 += "$2rameau\n"
     return z606
 
 # dans une liste de suggestions, identifier celles qui n'ont pas d'ancêtre dans les suggestions : les racines (roots)
