@@ -179,8 +179,9 @@ def cross_select(text, propositions, instruction):
     # Construire les couples (document, label)
     pairs = [[text, label] for label in propositions]
     print("pairs",pairs)
-    # Scores du cross-encoder
-    scores = encoder4.predict(pairs)
+    # Scores du cross-encoder (protégé par verrou dédié contre la contention tokenizer/CUDA)
+    with get_encoder_lock(encoder4):
+        scores = encoder4.predict(pairs)
     # Coupler scores + labels
     reranked = sorted(zip(propositions, scores), key=lambda x: -x[1])
 
@@ -206,7 +207,8 @@ def embed_select(text, propositions, instruction):
     t0 = pc() # mesurer le temps de traitement
     all_texts = [text] + propositions
     print("pairs",all_texts)
-    embeddings = encoder3.encode(all_texts, convert_to_numpy=True, normalize_embeddings=True)
+    with get_encoder_lock(encoder3):
+        embeddings = encoder3.encode(all_texts, convert_to_numpy=True, normalize_embeddings=True)
     title_embedding = embeddings[0]
     subject_embeddings = embeddings[1:]
     scores = [cosine_similarity(title_embedding, subj_emb) for subj_emb in subject_embeddings]

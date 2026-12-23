@@ -1,4 +1,5 @@
 import re
+import threading
 
 import pandas as pd
 import simplemma
@@ -6,120 +7,109 @@ import nltk
 from texthero import preprocessing as preprocessing2
 import texthero as hero
 
-def clean_and_lemmatize(titre, resume):
-    
-    clean_pipeline = [preprocessing2.fillna,
-                      preprocessing2.lowercase,
-                      preprocessing2.remove_whitespace,
-                      preprocessing2.remove_diacritics]
+_WHITESPACE_TOKENIZER = nltk.tokenize.WhitespaceTokenizer()
+_CLEAN_PIPELINE = [
+    preprocessing2.fillna,
+    preprocessing2.lowercase,
+    preprocessing2.remove_whitespace,
+    preprocessing2.remove_diacritics,
+]
+_LOCKS_GUARD = threading.Lock()
+_ENCODER_LOCKS: dict[int, threading.Lock] = {}
 
+
+def get_encoder_lock(encoder) -> threading.Lock:
+    """Retourne un verrou dédié à un encodeur pour sécuriser ses appels multi-threads (tokenizer Rust / CUDA)."""
+    key = id(encoder)
+    with _LOCKS_GUARD:
+        lock = _ENCODER_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _ENCODER_LOCKS[key] = lock
+        return lock
+
+
+def clean_and_lemmatize(titre, resume):
+    """Nettoie (minuscules, accents, espaces) et lemmatise en français le titre et le résumé."""
     def lemmatize_text(text):
-        w_tokenizer = nltk.tokenize.WhitespaceTokenizer()
-        return ' '.join(word for word in [simplemma.lemmatize(w, lang='fr') for w in w_tokenizer.tokenize(text)])
-    w_tokenizer = nltk.tokenize.WhitespaceTokenizer()
-    lemmatizer = nltk.stem.WordNetLemmatizer()
-    Descr = pd.Series([titre + ", " + resume])
-    Descr = hero.clean(Descr, clean_pipeline)
-    Descr = Descr.apply(lemmatize_text)
-    
-    return Descr
+        return ' '.join(simplemma.lemmatize(w, lang='fr') for w in _WHITESPACE_TOKENIZER.tokenize(text))
+
+    descr = pd.Series([titre + ", " + resume])
+    descr = hero.clean(descr, _CLEAN_PIPELINE)
+    descr = descr.apply(lemmatize_text)
+    return descr
+
 
 def predict_qdrant(qdrant, encoder, text, collection, subjectsMaxCount):
     """
     Exécute une recherche vectorielle dans la collection Qdrant spécifiée.
-    
+
     Utilise l'API Query (query_points) de qdrant-client.
-    
+
     Args:
         qdrant: Client QdrantClient initialisé.
         encoder: Modèle SentenceTransformer pour vectoriser le texte.
         text (str): Texte nettoyé et lemmatisé à rechercher.
         collection (str): Nom de la collection vectorielle dans Qdrant.
         subjectsMaxCount (int): Nombre maximum de résultats retournés.
-        
+
     Returns:
         list[dict]: Liste de dictionnaires contenant le score de similarité et le payload.
     """
+    # Sérialise uniquement l'encodage (tokenizer Rust / CUDA) par encodeur, pas l'appel réseau Qdrant
+    with get_encoder_lock(encoder):
+        query_vector = encoder.encode(text).tolist()
+
     response = qdrant.query_points(
         collection_name=collection,
-        query=encoder.encode(text).tolist(),
+        query=query_vector,
         limit=subjectsMaxCount
     )
-    
-    load_items = []
-    print("pour:" + collection)
-    for hit in response.points:
-        load_items.append({'score': hit.score, 'label': hit.payload})
-        print({'score': hit.score, 'label': hit.payload})
 
-    return load_items
+    return [{'score': hit.score, 'label': hit.payload} for hit in response.points]
 
-def extract_json_qdrant(text):
-     
-    global df_res
-    load_items = []
-    
-    for items in text:
-        load_items.append({'label': items['label']['a'],'score': items['score']  })
 
-    z = pd.DataFrame(load_items)
-  
-    df_res = pd.concat([df_res, z], ignore_index=True)
+def extract_json_qdrant(items):
+    """Convertit les résultats bruts Qdrant en DataFrame local (thread-safe, sans variable globale)."""
+    load_items = [{'label': item['label']['a'], 'score': item['score']} for item in items]
+    return pd.DataFrame(load_items, columns=['label', 'score'])
 
-    return z
-    
+
 def process_label(label):
+    """Sépare un label 'mot#id [-- mot#id]' en tuple (mots, ids)."""
     regexppn = '[0-9]{8}([0-9]|X){1}'
     # Séparation en cas de plusieurs mots#id (collections chains_ : 'PPN#mot -- PPN#mot')
     mots_ids = [mot_id.strip() for mot_id in label.split('--')]
-    print("")
-    print("mots_ids",mots_ids)
     # partition (et non split()[1]) : un fragment sans '#' ne fait plus planter toute la requête (erreur 500)
-    mots = [mot_id.partition('#')[0] for mot_id in mots_ids]  # Extraction des mots
-    ids = [mot_id.partition('#')[2] for mot_id in mots_ids]  # Extraction des IDs
-    # swap of ids and mots list because somme models are built this way : 027229629#Bureaucratie, and not #Bureaucratie#02722962 !! TODO harmoniser
-    if bool(re.fullmatch(regexppn, mots[0])) :         
+    mots = [mot_id.partition('#')[0] for mot_id in mots_ids]
+    ids = [mot_id.partition('#')[2] for mot_id in mots_ids]
+    # swap of ids and mots list because some models are built this way : 027229629#Bureaucratie
+    if bool(re.fullmatch(regexppn, mots[0])):
         ids2switch = ids
         ids = mots
         mots = ids2switch
     return ' -- '.join(mots), '--'.join(ids)
 
+
 def embedding_qdrant(titre, resume, qdrant, encoder, collection, subjectsMaxCount):
+    """Nettoie/lemmatise la notice, interroge Qdrant et retourne un DataFrame local (label, id, score)."""
+    descr = clean_and_lemmatize(titre, resume or '')
+    query_text = str(descr.iloc[0])
 
-    
-    # Vérifie si le résumé est présent
-    if resume:
-        DESCR = clean_and_lemmatize(titre, resume)
-    else:
-        DESCR = clean_and_lemmatize(titre, '')  # Si le résumé est absent, passe une chaîne vide
-    '''
-    if resume:
-        DESCR = pd.Series([titre + ". " + resume])
-    else:
-        DESCR = pd.Series([titre + ". " + ""])
-    '''
-    
-    valeur_specifique = DESCR[0]
-    chaine_de_caracteres = str(valeur_specifique)
-    data = {'result': [chaine_de_caracteres]}
-    df = pd.DataFrame(data)
+    hits = predict_qdrant(qdrant, encoder, query_text, collection, subjectsMaxCount)
+    df_res = extract_json_qdrant(hits)
+    if df_res.empty:
+        return pd.DataFrame(columns=['label', 'id', 'score'])
 
-    global df_res
-    df_res = pd.DataFrame()
-    df['PREDICT'] = df['result'].apply(lambda x: predict_qdrant(qdrant, encoder, x, collection, subjectsMaxCount))
-
-    df_test2 = df[['PREDICT']]
-    print(df_test2)
-
-    df_test2.apply(lambda x: extract_json_qdrant(x.PREDICT), axis=1)
-    df_res['label'] = df_res['label'].replace('#u#', '_', regex=True).replace('#d#', '"', regex=True).replace(
-        '#c#', '\'', regex=True).replace('_', ' ', regex=True)
+    df_res['label'] = (
+        df_res['label']
+        .replace('#u#', '_', regex=True)
+        .replace('#d#', '"', regex=True)
+        .replace('#c#', "'", regex=True)
+        .replace('_', ' ', regex=True)
+    )
     df_res['label'], df_res['id'] = zip(*df_res['label'].apply(process_label))
-  #  df_res['id'] = df_res['label'].str.split('#').str[1]
-   # df_res['label'] = df_res['label'].str.split('#').str[0]
-  
-    df_res = df_res[['label', 'id', 'score']]
-    return df_res
+    return df_res[['label', 'id', 'score']]
 
 
 
