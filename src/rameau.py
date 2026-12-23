@@ -1,26 +1,30 @@
 from dotenv import load_dotenv
+import asyncio
 import os
 import sys
+import threading
 from pathlib import Path
 
 load_dotenv()
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+import httpx
 import pandas as pd
 import numpy as np
-import json           
+import json
 import torch
+from config import settings
 from embed_lib import *
 from qdrant_client import QdrantClient
 from sentence_transformers import SentenceTransformer, CrossEncoder
 import time
 from time import perf_counter as pc
-import datetime                       
+import datetime
 from langdetect import detect
-from openai import OpenAI
+from openai import AsyncOpenAI
 import ast
 
 
@@ -32,26 +36,20 @@ import ast
 
 
 # Préfixe de chemin exposé par le reverse proxy (ex: /api/v1 en test/prod, vide en local)
-root_path = os.getenv("INDEXATION_SUJET_API_ROOT_PATH", "").strip()
-app = FastAPI(root_path=root_path)
-origins = ['*']
+app = FastAPI(root_path=settings.API_ROOT_PATH)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins,
-    allow_credentials=True,
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=settings.CORS_ORIGINS != ['*'],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-adress_qdrant = os.getenv("INDEXATION_SUJET_QDRANT_HOST", os.getenv("QDRANT_HOST", "localhost"))
-port_qdrant = int(os.getenv("INDEXATION_SUJET_QDRANT_PORT", os.getenv("QDRANT_PORT", 6333)))
-                
-Qdrant_Client = QdrantClient(host=adress_qdrant, port=port_qdrant)
+Qdrant_Client = QdrantClient(host=settings.QDRANT_HOST, port=settings.QDRANT_PORT)
 
 # Configuration du périphérique d'inférence (GPU NVIDIA CUDA prioritaire)
-enable_gpu = os.getenv("ENABLE_GPU", "true").lower() in ("true", "1", "yes")
-device = "cuda" if (enable_gpu and torch.cuda.is_available()) else "cpu"
+device = "cuda" if (settings.ENABLE_GPU and torch.cuda.is_available()) else "cpu"
 print(f"[RAMEAU] Périphérique d'inférence sélectionné : {device.upper()}")
 if device == "cuda":
     print(f"[RAMEAU] GPU actif : {torch.cuda.get_device_name(0)} (VRAM totale : {torch.cuda.get_device_properties(0).total_memory / 1e9:.2f} Go)")
@@ -142,16 +140,38 @@ print(sys.getsizeof(get_lang))
 
 #### LLM ###
 
-abes_llama3 = os.getenv('INDEXATION_SUJET_LLM_URL', os.getenv('ABES_LLM_URL', 'http://indexation-sujet-llm:11434/v1'))
-key_abes_llama3 = os.getenv('INDEXATION_SUJET_LLM_KEY', os.getenv('ABES_LLM_KEY', 'ollama'))
-abes_model = os.getenv('INDEXATION_SUJET_LLM_MODEL', os.getenv('ABES_LLM_MODEL', 'llama-3.1-8b'))
+abes_llama3 = settings.ABES_LLM_URL
+key_abes_llama3 = settings.ABES_LLM_KEY
+abes_model = settings.ABES_LLM_MODEL
 print(f"[RAMEAU] LLM : url={abes_llama3} modèle={abes_model}")
 
-# Créer une connexion à un LLM:
-client = OpenAI(
-    base_url = abes_llama3,
-    api_key= key_abes_llama3, # required, but unused
+_LLM_TIMEOUT = 25.0
+_LLM_MAX_TOKENS = 150
+_LLM_MAX_CONNECTIONS = 128
+
+# Pool HTTP asynchrone dédié : évite de saturer les threads Python et permet de
+# maintenir un grand nombre de requêtes LLM concurrentes vers Ollama/vLLM.
+_llm_http_client = httpx.AsyncClient(
+    timeout=httpx.Timeout(_LLM_TIMEOUT, connect=5.0),
+    limits=httpx.Limits(
+        max_connections=_LLM_MAX_CONNECTIONS,
+        max_keepalive_connections=64,
+    ),
 )
+
+# Client OpenAI asynchrone (max_retries=0 : pas de retry bloquant sous charge, repli immédiat sur intersection2models)
+client = AsyncOpenAI(
+    base_url=abes_llama3,
+    api_key=key_abes_llama3,
+    timeout=_LLM_TIMEOUT,
+    max_retries=0,
+    http_client=_llm_http_client,
+)
+
+# Verrou léger pour sérialiser l'écriture concurrente dans history.txt
+_history_lock = threading.Lock()
+# Préfixes des modèles raisonneurs dont le mode thinking doit être désactivé pour garder une latence < 1s
+_REASONING_MODEL_PREFIXES = ("qwen3", "deepseek-r1", "qwq")
 
 def cross_select(text, propositions, instruction):
     
@@ -201,24 +221,49 @@ def embed_select(text, propositions, instruction):
     return resu
     
     
-def llm_select(text, propositions, instruction):
-    t0 = pc() # mesurer le temps de traitement
-    content = "Voici le résumé d'un document : \n"+text+"\n---\n"+instruction+" :\n"+propositions+"\n---\n"+"Réponds de manière brève, en ne mettant que la liste des mots-clés qui ne représentent pas le contenu du résumé."
-    #print(content)
+async def llm_select(text, propositions, instruction):
+    """Interroge le LLM de manière asynchrone pour filtrer les mots-clés intrus.
+
+    Retourne la chaîne brute du LLM (mots-clés séparés par des virgules), ou None
+    en cas d'indisponibilité/timeout afin que l'appelant se replie sur intersection2models.
+    """
+    t0 = pc()  # mesurer le temps de traitement
+    content = (
+        "Voici le résumé d'un document :\n"
+        + text
+        + "\n---\n"
+        + instruction
+        + " :\n"
+        + propositions
+        + "\n---\n"
+        + "Réponds uniquement par la liste des mots-clés intrus séparés par des virgules, sans aucun autre texte."
+    )
     resu = None  # None = LLM indisponible : l'appelant se replie sur intersection2models
-    try :
-        response = client.chat.completions.create(
-          model= abes_model,
-         temperature = 0.1,
-          messages=[
-            {"role": "system", "content": "You are a helpful assistant that is designed to output simple lists, with items separated by comma. Do not output anything else."},
-            {"role": "user", "content": content}
-          ]
-        )
+    try:
+        kwargs = {
+            "model": abes_model,
+            "temperature": 0.1,
+            "max_tokens": _LLM_MAX_TOKENS,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "Tu es un assistant bibliographique francophone spécialisé en indexation RAMEAU. "
+                        "Réponds uniquement par une liste simple d'éléments séparés par des virgules, sans explication ni phrase."
+                    ),
+                },
+                {"role": "user", "content": content},
+            ],
+        }
+        # Désactive le mode thinking sur les modèles raisonneurs (ex: qwen3) pour éviter les latences > 30s
+        if abes_model.lower().startswith(_REASONING_MODEL_PREFIXES):
+            kwargs["extra_body"] = {"think": False}
+
+        response = await client.chat.completions.create(**kwargs)
         resu = response.choices[0].message.content
-    except Exception as e :
+    except Exception as e:
         print(f"[RAMEAU] Erreur LLM ({abes_llama3}, modèle {abes_model}) : {type(e).__name__} : {e} / cause : {e.__cause__!r}")
-    print(pc()-t0)
+    print(f"[RAMEAU] LLM duration={pc() - t0:.2f}s")
     return resu
 
 # On passe union_list_best et non union_list (sauf exception)
@@ -473,11 +518,51 @@ def jsonTo606(data, structure, formatt) :
     print('Final :')
     return display
 
+def _save_request_artifacts(agent: str, doc_id: str, title: str, summary: str, instant: datetime.datetime, response_data: dict):
+    """Persiste de manière non bloquante la trace dans history.txt et la réponse JSON sur disque."""
+    try:
+        os.makedirs(HISTORY_DIR, exist_ok=True)
+        file_path = HISTORY_DIR / "history.txt"
+        line = "\n" + agent + ";" + doc_id + ";" + title.replace(";", ",") + ";" + summary.replace(";", ",") + ";" + str(instant)
+        with _history_lock:
+            with open(file_path, 'a', encoding="utf-8") as file:
+                file.write(line)
+    except Exception as e:
+        print(f"[RAMEAU] Erreur écriture history.txt : {e}")
+
+    instant_clean = str(instant).replace(":", "-").replace(".", "-").replace(" ", "-")
+    try:
+        os.makedirs(RESPONSES_DIR, exist_ok=True)
+        if doc_id != "":
+            file_path_response = RESPONSES_DIR / f"{doc_id}_{instant_clean}.json"
+        else:
+            file_path_response = RESPONSES_DIR / f"{instant_clean}.json"
+        with open(file_path_response, 'a', encoding="utf-8") as file_response:
+            file_response.write(json.dumps(response_data, ensure_ascii=False))
+    except Exception as e:
+        print(f"[RAMEAU] Erreur écriture réponse JSON : {e}")
+
+
+def _build_html_page(response_data: dict, structure: str) -> str:
+    """Construit la page HTML des propositions RAMEAU uniquement lorsque le format HTML est demandé."""
+    return (
+        '<!DOCTYPE html>\n    <html>\n        <head>\n            <title>Propositions</title>\n'
+        '            <meta charset="utf-8" />\n        </head>\n        <body>'
+        + ''.join(jsonTo606(response_data, structure, 'html')).replace("\n", "<br />")
+        + '\n            \n        </body>\n    </html>'
+    )
+
+
+# Liste blanche des établissements testeurs (set pour recherche O(1) à chaque requête)
+ALLOWED_RCRS = {
+    "991279901","341720001","RCR","040702201","040702202","041922301","050612101","060832301","060835201","081052203","103872101","103872201","103872202","110692201","130010001","130012101","130012102","130012103","130012104","130012105","130012201","130012202","130012203","130012204","130012205","130012206","130012207","130012210","130012211","130012212","130012213","130012214","130012215","130012216","130012218","130012219","130012220","130012221","130012222","130012223","130012224","130012225","130012226","130012227","130012228","130012229","130012230","130012231","130012232","130012233","130012234","130012235","130012236","130012303","130012305","130015206","130019801","130019802","130042201","130042202","130052201","130282201","130552101","130552102","130552103","130552104","130552105","130552106","130552107","130552108","130552109","130552205","130552206","130552207","130552208","130552209","130552210","130552316","130555104","130555208","130555403","130559901","130559902","130559903","130559904","132032201","132132301","132135201","132139901","141182304","212312306","221132206","221132207","222772103","222782101","222782201","241725201","263622101","263622201","263622202","263622203","263622302","290395201","301892101","301892102","301892103","301892104","301892105","301892201","301899901","340322101","340322102","341720002","341722101","341722102","341722103","341722104","341722105","341722106","341722108","341722109","341722110","341722111","341722112","341722113","341722204","341722206","341722207","341722208","341722209","341722210","341722211","341722212","341722213","341722214","341722215","341722216","341722217","341722218","341722219","341722220","341722221","341722222","341722223","341722224","341722225","341722226","341722227","341722228","341722229","341722230","341722231","341722232","341722233","341722234","341722235","341722236","341722237","341722238","341722239","341722240","341722241","341722242","341722243","341722244","341722245","341722246","341722247","341722295","341722296","341722298","341722299","341722321","341723001","341725106","341725107","341729801","341729802","341729901","343012101","350472301","350935201","352380001","352380002","352382101","352382102","352382103","352382104","352382105","352382106","352382122","352382126","352382136","352382139","352382209","352382210","352382212","352382213","352382215","352382217","352382221","352382227","352382230","352382233","352382237","352382238","352382239","352382240","352382241","352382242","352382243","352382244","352382245","352382246","352382248","352382249","352382250","352382251","352382339","352385136","352385201","352389801","352389902","361455201","372610001","372610011","372612101","372612102","372612103","372612104","372612201","372612203","372612204","372612205","372612206","372612208","372612209","372612210","372612211","372612212","372612213","372612214","372612215","372612216","372612217","372612218","372612302","372615206","372615207","372615209","372619801","381512201","381852101","381852202","381852203","381852205","381852206","381852207","381852208","381852209","381852210","381852301","381852305","381852306","384210001","384212101","384212102","384212103","384212202","384212203","384212205","384212207","384212208","384212209","384212213","384212214","384212218","384212221","384212223","384212224","384212226","384212227","384212229","384212233","384212237","384212238","384212301","384212302","384212304","384215102","384215204","384219801","384219901","384219902","385162101","385442201","410182101","480952201","511082201","514540001","514542101","514542102","514542103","514542104","514542217","514542218","514542304","514549801","514549901","521212201","543952311","661362201","730652301","740102302","740422301","751050006","751050009","751052119","751052304","751052305","751052306","751052307","751052308","751052309","751052310","751052311","751052312","751052313","751052328","751052337","751055103","751055104","751055105","751055106","751055206","751055207","751055208","751055209","751055214","751055215","751055221","751055226","751055229","751055232","751055233","751059804","751059807","751059902","751059911","751070003","751072303","751079802","751079901","751122301","751132301","751162302","763512303","781585201","840072203","841275201","861942305","911145101","991270001","991272301","991272302","991272303","991279801"
+}
+
 instruction = "Parmi la liste de mots-clés qui suit, donne-moi la sous-liste des mots-clés qui ne représentent pas le contenu du résumé"
 #instruction = "Parmi la liste de mots-clés qui suit, donne-moi la sous-liste des mots-clés qui ne représentent pas le contenu du résumé, sous la même forme "
 
 @app.get("/rameau")
-async def index_subjects(Title: str, Summary: str = None, docId: str = '', models: str = None, aggregationType: str = None, vocabulary: str = 'rameau', subjectsMaxCount: int = 5, Agent: str = '', Format: str = 'json',request: Request=None):
+async def index_subjects(Title: str, Summary: str = None, docId: str = '', models: str = None, aggregationType: str = None, vocabulary: str = 'rameau', subjectsMaxCount: int = 5, Agent: str = '', Format: str = 'json', request: Request = None, background_tasks: BackgroundTasks = None):
     #print(request.headers['user-agent'])
     liste_models = list(MODELS)  # modèles = collections Qdrant (cf. MODELS)
     liste_agregation = ['union','intersection','intersection2models','intersection2models1best', 'llm', 'lilimarlene','cross','qdrant','embbed']
@@ -528,15 +613,11 @@ async def index_subjects(Title: str, Summary: str = None, docId: str = '', model
         if NON_FR_MODEL not in liste_models_best:
             liste_models_best.insert(0, NON_FR_MODEL)
 
-   #xx
-    RCRs = ["991279901","341720001","RCR","040702201","040702202","041922301","050612101","060832301","060835201","081052203","103872101","103872201","103872202","110692201","130010001","130012101","130012102","130012103","130012104","130012105","130012201","130012202","130012203","130012204","130012205","130012206","130012207","130012210","130012211","130012212","130012213","130012214","130012215","130012216","130012218","130012219","130012220","130012221","130012222","130012223","130012224","130012225","130012226","130012227","130012228","130012229","130012230","130012231","130012232","130012233","130012234","130012235","130012236","130012303","130012305","130015206","130019801","130019802","130042201","130042202","130052201","130282201","130552101","130552102","130552103","130552104","130552105","130552106","130552107","130552108","130552109","130552205","130552206","130552207","130552208","130552209","130552210","130552316","130555104","130555208","130555403","130559901","130559902","130559903","130559904","132032201","132132301","132135201","132139901","141182304","212312306","221132206","221132207","222772103","222782101","222782201","241725201","263622101","263622201","263622202","263622203","263622302","290395201","301892101","301892102","301892103","301892104","301892105","301892201","301899901","340322101","340322102","341720002","341722101","341722102","341722103","341722104","341722105","341722106","341722108","341722109","341722110","341722111","341722112","341722113","341722204","341722206","341722207","341722208","341722209","341722210","341722211","341722212","341722213","341722214","341722215","341722216","341722217","341722218","341722219","341722220","341722221","341722222","341722223","341722224","341722225","341722226","341722227","341722228","341722229","341722230","341722231","341722232","341722233","341722234","341722235","341722236","341722237","341722238","341722239","341722240","341722241","341722242","341722243","341722244","341722245","341722246","341722247","341722295","341722296","341722298","341722299","341722321","341723001","341725106","341725107","341729801","341729802","341729901","343012101","350472301","350935201","352380001","352380002","352382101","352382102","352382103","352382104","352382105","352382106","352382122","352382126","352382136","352382139","352382209","352382210","352382212","352382213","352382215","352382217","352382221","352382227","352382230","352382233","352382237","352382238","352382239","352382240","352382241","352382242","352382243","352382244","352382245","352382246","352382248","352382249","352382250","352382251","352382339","352385136","352385201","352389801","352389902","361455201","372610001","372610011","372612101","372612102","372612103","372612104","372612201","372612203","372612204","372612205","372612206","372612208","372612209","372612210","372612211","372612212","372612213","372612214","372612215","372612216","372612217","372612218","372612302","372615206","372615207","372615209","372619801","381512201","381852101","381852202","381852203","381852205","381852206","381852207","381852208","381852209","381852210","381852301","381852305","381852306","384210001","384212101","384212102","384212103","384212202","384212203","384212205","384212207","384212208","384212209","384212213","384212214","384212218","384212221","384212223","384212224","384212226","384212227","384212229","384212233","384212237","384212238","384212301","384212302","384212304","384215102","384215204","384219801","384219901","384219902","385162101","385442201","410182101","480952201","511082201","514540001","514542101","514542102","514542103","514542104","514542217","514542218","514542304","514549801","514549901","521212201","543952311","661362201","730652301","740102302","740422301","751050006","751050009","751052119","751052304","751052305","751052306","751052307","751052308","751052309","751052310","751052311","751052312","751052313","751052328","751052337","751055103","751055104","751055105","751055106","751055206","751055207","751055208","751055209","751055214","751055215","751055221","751055226","751055229","751055232","751055233","751059804","751059807","751059902","751059911","751070003","751072303","751079802","751079901","751122301","751132301","751162302","763512303","781585201","840072203","841275201","861942305","911145101","991270001","991272301","991272302","991272303","991279801"]
-
-    if Agent =="" :
+    if Agent == "":
         return HTMLResponse(content=f"Init avec agent null ok.", status_code=200)
-    
-    if Agent not in RCRs :
+
+    if Agent not in ALLOWED_RCRS:
         return HTMLResponse(content=f"Votre bibliothèque ne peut accéder à ce service réservé aux établissements testeurs.", status_code=200)
-        #raise HTTPException(status_code=400, detail=f"Votre bibliothèque ne peut accéder à ce service réservé aux établissements testeurs.")
     
     if aggregationType is not None:
         cleaned_types = aggregationType.lower()
@@ -557,9 +638,12 @@ async def index_subjects(Title: str, Summary: str = None, docId: str = '', model
     
     if vocabulary == 'rameau':
         for model_name in liste_models_in_param:
-            # Le nom du modèle est le nom de la collection Qdrant ; l'encodeur est déduit de son alias
+            # Le nom du modèle est le nom de la collection Qdrant ; l'encodeur est déduit de son alias.
+            # Exécution hors boucle asyncio pour ne jamais bloquer les autres requêtes concurrentes.
             start_time_model = time.time()
-            result_data[model_name], _ = process_embedding_qdrant(Title, Summary, Qdrant_Client, encoder_for(model_name), model_name, subjectsMaxCount)
+            result_data[model_name], _ = await asyncio.to_thread(
+                process_embedding_qdrant, Title, Summary, Qdrant_Client, encoder_for(model_name), model_name, subjectsMaxCount
+            )
             end_time_model = time.time()
 
             # Limiter le nombre de résultats si nécessaire
@@ -706,102 +790,45 @@ async def index_subjects(Title: str, Summary: str = None, docId: str = '', model
         labels_a_traiter = [x['label'] for x in list_a_traiter]
         
         if "llm" in types_propres or "lilimarlene" in types_propres:
-            print("llm",types_propres)
-            # Comme l'expérimentation labo : le LLM filtre l'union des modèles best (et non la dernière agrégation)
-            llm_resu = llm_select(Title+". "+Summary, ", ".join(union_labels_best), instruction)
+            # Comme l'expérimentation labo : le LLM filtre l'union des modèles best (et non la dernière agrégation).
+            # Appel asynchrone natif (AsyncOpenAI) : ne consomme aucun thread et supporte une forte concurrence.
+            llm_resu = await llm_select(Title + ". " + Summary, ", ".join(union_labels_best), instruction)
             if llm_resu is None:
                 print("[RAMEAU] LLM indisponible : repli sur intersection2models")
                 union_llm_list_best = []
             else:
                 union_llm_list_best = llm_postprocess(llm_resu, union_list_best) or []
 
-            print("union_llm_list_best",union_llm_list_best)
             aggregated_predictions["llm"] = union_llm_list_best
-            #aggregated_predictions["llm"] = resultats_2models_list
         if "cross" in types_propres:
-            #print("llm")
-            union_llm_list_cross=[]
-            
-            tmp=cross_select(Title+". "+Summary, labels_a_traiter, list_a_traiter)
+            tmp = await asyncio.to_thread(cross_select, Title + ". " + Summary, labels_a_traiter, list_a_traiter)
             union_llm_list_cross = cross_postprocess(tmp, list_a_traiter)
-            print("union_llm_list_cross",union_llm_list_cross)
             aggregated_predictions["cross"] = union_llm_list_cross
-            
+
         if "embbed" in types_propres:
-            #print("llm")
-            union_llm_list_cross=[]
-            
-            tmp=embed_select(Title+". "+Summary, labels_a_traiter, list_a_traiter)
+            tmp = await asyncio.to_thread(embed_select, Title + ". " + Summary, labels_a_traiter, list_a_traiter)
             union_llm_list_emb = emb_postprocess(tmp, list_a_traiter)
-            print("union_llm_list_emb",union_llm_list_emb)
             aggregated_predictions["emb"] = union_llm_list_emb
-            #aggregated_predictions["llm"] = resultats_2models_list
 
         response_data["PredictionByAggregation"] = aggregated_predictions
-        print("response_data",response_data)
 
-    # Fichier de traces (stocké dans /app/data/history)
+    # Écriture asynchrone (après envoi de la réponse HTTP) des traces et réponses JSON
     instant = datetime.datetime.now()
-    try:
-        os.makedirs(HISTORY_DIR, exist_ok=True)
-        file_path = HISTORY_DIR / "history.txt"
-        with open(file_path, 'a', encoding="utf-8") as file:
-            file.write("\n" + Agent + ";" + docId + ";" + Title.replace(";", ",") + ";" + Summary.replace(";", ",") + ";" + str(instant))
-    except Exception as e:
-        print(f"[RAMEAU] Erreur écriture history.txt : {e}")
-
-    # Fichier de réponse JSON (stocké dans /app/data/responses)
-    instant_clean = str(instant).replace(":", "-").replace(".", "-").replace(" ", "-")
-    try:
-        os.makedirs(RESPONSES_DIR, exist_ok=True)
-        if docId != "":
-            file_path_response = RESPONSES_DIR / f"{docId}_{instant_clean}.json"
-        else:
-            file_path_response = RESPONSES_DIR / f"{instant_clean}.json"
-        with open(file_path_response, 'a', encoding="utf-8") as file_response:
-            file_response.write(json.dumps(response_data, ensure_ascii=False))
-    except Exception as e:
-        print(f"[RAMEAU] Erreur écriture réponse JSON : {e}")
-            
-    page="""<!DOCTYPE html>
-    <html>
-        <head>
-            <title>Propositions</title>
-            <meta charset="utf-8" />
-        </head>
-        <body>"""+ ''.join(jsonTo606(response_data, 'flat', 'html')).replace("\n","<br />") +"""
-            
-        </body>
-    </html>"""
-    
-    page_tree="""<!DOCTYPE html>
-    <html>
-        <head>
-            <title>Propositions</title>
-            <meta charset="utf-8" />
-        </head>
-        <body>"""+ ''.join(jsonTo606(response_data, 'tree', 'html')).replace("\n","<br />") +"""
-            
-        </body>
-    </html>"""
-    
-    if Format =="text" :
-        #return HTMLResponse(content=jsonTo606(response_data), status_code=200)
-        return HTMLResponse(content=''.join(jsonTo606(response_data, 'tree', 'text')), status_code=200)
-    if Format =="text_flat" :
-        #return HTMLResponse(content=jsonTo606(response_data), status_code=200)
-        return HTMLResponse(content=''.join(jsonTo606(response_data, 'flat', 'text')), status_code=200)
-    if Format =="text_tree" :
-        #return HTMLResponse(content=jsonTo606(response_data), status_code=200)
-        return HTMLResponse(content=''.join(jsonTo606(response_data, 'tree', 'text')), status_code=200)
-    if Format =="html" :
-        return HTMLResponse(content=page_tree, status_code=200)
-    if Format =="html_flat" :
-        return HTMLResponse(content=page, status_code=200)
-    if Format =="html_tree" :
-        return HTMLResponse(content=page_tree, status_code=200)
+    if background_tasks is not None:
+        background_tasks.add_task(_save_request_artifacts, Agent, docId, Title, Summary, instant, response_data)
     else:
-        return JSONResponse(content=response_data)
+        await asyncio.to_thread(_save_request_artifacts, Agent, docId, Title, Summary, instant, response_data)
+
+    # Construction paresseuse : ne calcule jsonTo606 / HTML que pour le format demandé
+    if Format == "text" or Format == "text_tree":
+        return HTMLResponse(content=''.join(jsonTo606(response_data, 'tree', 'text')), status_code=200)
+    if Format == "text_flat":
+        return HTMLResponse(content=''.join(jsonTo606(response_data, 'flat', 'text')), status_code=200)
+    if Format == "html" or Format == "html_tree":
+        return HTMLResponse(content=_build_html_page(response_data, 'tree'), status_code=200)
+    if Format == "html_flat":
+        return HTMLResponse(content=_build_html_page(response_data, 'flat'), status_code=200)
+    return JSONResponse(content=response_data)
 
     #return response_data
 
