@@ -29,13 +29,13 @@ class Settings:
     """
 
     # --- Configuration Qdrant ---
-    QDRANT_HOST: str = os.getenv("INDEXATION_SUJET_QDRANT_HOST", "localhost")
-    QDRANT_PORT: int = int(os.getenv("INDEXATION_SUJET_QDRANT_PORT", "6333"))
+    QDRANT_HOST: str = os.getenv("INDEXATION_SUJET_QDRANT_HOST", os.getenv("QDRANT_HOST", "localhost"))
+    QDRANT_PORT: int = int(os.getenv("INDEXATION_SUJET_QDRANT_PORT", os.getenv("QDRANT_PORT", "6333")))
 
     # --- Configuration LLM ABES ---
-    ABES_LLM_URL: str = os.getenv("INDEXATION_SUJET_LLM_URL", "http://indexation-sujet-llm:11434/v1").strip()
-    ABES_LLM_KEY: str = os.getenv("INDEXATION_SUJET_LLM_KEY", "").strip()
-    ABES_LLM_MODEL: str = os.getenv("INDEXATION_SUJET_LLM_MODEL", "llama-3.1-8b").strip()
+    ABES_LLM_URL: str = os.getenv("INDEXATION_SUJET_LLM_URL", os.getenv("ABES_LLM_URL", "http://indexation-sujet-llm:11434/v1")).strip()
+    ABES_LLM_KEY: str = os.getenv("INDEXATION_SUJET_LLM_KEY", os.getenv("ABES_LLM_KEY", "ollama")).strip() or "ollama"
+    ABES_LLM_MODEL: str = os.getenv("INDEXATION_SUJET_LLM_MODEL", os.getenv("ABES_LLM_MODEL", "ministral-3:8b")).strip()
 
     # --- Configuration Serveur FastAPI ---
     API_HOST: str = os.getenv("INDEXATION_SUJET_API_HTTP_HOST", "0.0.0.0")
